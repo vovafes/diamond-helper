@@ -237,7 +237,7 @@ def build_inactive_embed(guild_id: int) -> discord.Embed:
         lines = "*Список пуст — никто не в инактиве*"
 
     embed = discord.Embed(
-        title="📅 Люди, находящиеся в инактиве (Murrieta):",
+        title="📅 Люди, находящиеся в инактиве:",
         description=f"• Всего в инактиве **{count}** {declension(count)}\n\n{lines}",
         color=discord.Color.orange(),
         timestamp=datetime.now(),
@@ -261,7 +261,7 @@ def build_afk_embed(guild_id: int) -> discord.Embed:
         lines = "*Список пуст — никто не в АФК*"
 
     embed = discord.Embed(
-        title="⏳ Люди, находящиеся в АФК (Murrieta):",
+        title="⏳ Люди, находящиеся в АФК:",
         description=f"• Всего в АФК **{count}** {declension(count)}\n\n{lines}",
         color=discord.Color.blurple(),
         timestamp=datetime.now(),
