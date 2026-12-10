@@ -300,6 +300,10 @@ def save_data():
         "guild_shop_items":     {str(g): v for g, v in guild_shop_items.items()},
         "event_command_roles":  {str(g): v for g, v in event_command_roles.items()},
         "private_vc_settings":  {str(g): v for g, v in private_vc_settings.items()},
+        # Persisted so a restart (every push auto-deploys) does not forget which rooms are
+        # temporary and which panel message belongs to each: otherwise the rooms and their
+        # control panels outlive the restart and are never cleaned up.
+        "private_vcs":          {str(c): v for c, v in private_vcs.items()},
         "ticket_texts":         {str(g): v for g, v in ticket_texts.items()},
         "afk_list":             afk_list_serial,
         "afk_panels":           {str(g): v for g, v in afk_panels.items()},
@@ -470,6 +474,8 @@ def load_data():
                 event_command_roles[_gid]["list"] = list(set(existing + _vals))
         for g, v in data.get("private_vc_settings", {}).items():
             private_vc_settings[int(g)] = v
+        for c, v in data.get("private_vcs", {}).items():
+            private_vcs[int(c)] = v
         for g, v in data.get("ticket_texts", {}).items():
             ticket_texts[int(g)] = v
 

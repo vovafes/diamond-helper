@@ -4,6 +4,7 @@ import discord
 from discord import app_commands
 from discord import ui
 from legacy.app import (
+    bot,
     tree,
 )
 from legacy.helpers import (
@@ -111,6 +112,7 @@ class PVCUserActionModal(ui.Modal):
 
         elif self.action == "transfer":
             private_vcs[vc.id]["owner_id"] = member.id
+            save_data()
             await vc.set_permissions(interaction.user, overwrite=None)
             await vc.set_permissions(member, connect=True, manage_channels=True, move_members=True)
             # Обновить панель
@@ -149,6 +151,79 @@ async def _refresh_pvc_panel(guild: discord.Guild, vc: discord.VoiceChannel):
         await msg.edit(embed=build_private_vc_embed(owner, vc))
     except Exception:
         pass
+
+
+async def _delete_pvc_panel(guild: discord.Guild, data: dict) -> None:
+    """Удаляет сообщение-панель управления комнатой. Никогда не бросает.
+
+    Удаляем через partial message, без fetch_message: fetch требует у бота право
+    «Читать историю сообщений» в канале панелей, и без него старый код молча падал в
+    `except: pass` — комната удалялась, а панель оставалась висеть. Удалить своё
+    сообщение можно и без этого права.
+    """
+    msg_id, ch_id = data.get("panel_msg_id"), data.get("panel_channel_id")
+    if not msg_id or not ch_id:
+        return
+    ch = guild.get_channel(ch_id)
+    try:
+        if ch is not None:
+            await ch.get_partial_message(msg_id).delete()
+        else:   # канал не в кэше — удалить по id
+            await bot.get_partial_messageable(ch_id, guild_id=guild.id).get_partial_message(msg_id).delete()
+    except discord.NotFound:
+        pass    # панель уже удалена — это и было нужно
+    except discord.Forbidden:
+        print(f"WARNING: нет прав удалить панель приватной комнаты {msg_id} в канале {ch_id}")
+    except Exception as e:
+        print(f"WARNING: не удалось удалить панель приватной комнаты {msg_id}: {e!r}")
+
+
+async def cleanup_private_vc(guild: discord.Guild, vc_id: int, reason: str = "Приватный канал опустел") -> None:
+    """Удаляет приватную комнату ВМЕСТЕ с её панелью управления и забывает о ней.
+
+    Единственная точка удаления комнаты (опустела, владельца перекинули, комнату удалили
+    руками, зачистка на старте, не удалось переместить создателя), чтобы ни на одном пути
+    панель не пережила комнату. Ошибки Discord (уже удалено, нет прав) логируются и не
+    прерывают зачистку: панель удаляется, даже если комнату удалить не вышло, и наоборот.
+    """
+    data = private_vcs.pop(vc_id, None)
+    if data is None:
+        return
+    save_data()
+    vc = guild.get_channel(vc_id)
+    if vc is not None:
+        try:
+            await vc.delete(reason=reason)
+        except discord.NotFound:
+            pass
+        except discord.Forbidden:
+            print(f"WARNING: нет прав удалить приватную комнату {vc_id}")
+        except Exception as e:
+            print(f"WARNING: не удалось удалить приватную комнату {vc_id}: {e!r}")
+    await _delete_pvc_panel(guild, data)
+
+
+@bot.listen("on_guild_channel_delete")
+async def _pvc_channel_deleted(channel: discord.abc.GuildChannel):
+    """Комнату удалили руками (у владельца есть manage_channels) — убрать и её панель."""
+    if channel.id in private_vcs:
+        await cleanup_private_vc(channel.guild, channel.id)
+
+
+async def sweep_private_vcs(client: discord.Client) -> None:
+    """Зачистка на старте: пустые или исчезнувшие за время простоя комнаты удаляются с панелями.
+
+    Пока бот был выключен (а каждый push перезапускает его), события выхода из войса он не
+    видел, так что без этого опустевшие комнаты и их панели оставались бы навсегда.
+    Комнаты гильдий, которых нет в кэше, не трогаем — по пустому кэшу решать нельзя.
+    """
+    for vc_id, data in list(private_vcs.items()):
+        guild = client.get_guild(data.get("guild_id") or 0)
+        if guild is None:
+            continue
+        vc = guild.get_channel(vc_id)
+        if vc is None or not vc.members:
+            await cleanup_private_vc(guild, vc_id, reason="Приватный канал пуст (зачистка на старте)")
 
 
 class PrivateVCView(ui.View):

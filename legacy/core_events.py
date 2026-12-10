@@ -35,7 +35,10 @@ from legacy.obshak import (
 )
 from legacy.private_vc import (
     PrivateVCView,
+    _delete_pvc_panel,
     build_private_vc_embed,
+    cleanup_private_vc,
+    sweep_private_vcs,
 )
 from legacy.recruit import (
     RecruitCabinetView,
@@ -59,6 +62,7 @@ from legacy.state import (
     private_vc_settings,
     private_vcs,
     roster_settings,
+    save_data,
     ticket_panels,
     voice_join_times,
     voice_minutes,
@@ -112,6 +116,13 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
             voice_join_times[gid][uid] = now
 
     # ── Приватные комнаты ──
+    # Вышел из приватной комнаты (отключился или его перекинули) — удалить её, если пуста,
+    # вместе с панелью управления. Проверяется до настроек: если систему выключили, уже
+    # созданные комнаты всё равно должны убираться, а не висеть с панелями навсегда.
+    if (before.channel and before.channel.id in private_vcs
+            and before.channel != after.channel and not before.channel.members):
+        await cleanup_private_vc(member.guild, before.channel.id)
+
     settings = private_vc_settings.get(member.guild.id)
     if not settings:
         return
@@ -133,48 +144,45 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
                 user_limit=10,
                 overwrites=overwrites,
             )
-            await member.move_to(vc)
-        except Exception:
+        except Exception as e:
+            print(f"WARNING: не удалось создать приватную комнату для {member}: {e!r}")
             return
 
+        # Регистрируем комнату ДО перемещения: если создатель тут же выйдет, событие выхода
+        # должно её узнать и удалить, а не оставить пустую незарегистрированную комнату.
         private_vcs[vc.id] = {
             "owner_id": member.id,
             "guild_id": member.guild.id,
             "panel_msg_id": None,
             "panel_channel_id": None,
         }
+        save_data()
+        try:
+            await member.move_to(vc)
+        except Exception:
+            # Создатель уже ушёл из канала-триггера — комната никому не нужна.
+            await cleanup_private_vc(member.guild, vc.id)
+            return
 
         panel_ch_id = settings.get("panel_channel_id")
-        if panel_ch_id:
-            panel_ch = member.guild.get_channel(panel_ch_id)
-            if panel_ch:
-                try:
-                    msg = await panel_ch.send(
-                        embed=build_private_vc_embed(member, vc),
-                        view=PrivateVCView(),
-                    )
+        panel_ch = member.guild.get_channel(panel_ch_id) if panel_ch_id else None
+        if panel_ch:
+            try:
+                msg = await panel_ch.send(
+                    embed=build_private_vc_embed(member, vc),
+                    view=PrivateVCView(),
+                )
+            except Exception as e:
+                print(f"WARNING: не удалось отправить панель приватной комнаты {vc.id}: {e!r}")
+            else:
+                if vc.id in private_vcs:
                     private_vcs[vc.id]["panel_msg_id"]     = msg.id
                     private_vcs[vc.id]["panel_channel_id"] = panel_ch_id
-                except Exception:
-                    pass
-
-    # Пользователь вышел из приватного канала — удаляем если пусто
-    if before.channel and before.channel.id in private_vcs:
-        vc = before.channel
-        if len(vc.members) == 0:
-            data = private_vcs.pop(vc.id, {})
-            try:
-                await vc.delete(reason="Приватный канал опустел")
-            except Exception:
-                pass
-            if data.get("panel_msg_id") and data.get("panel_channel_id"):
-                panel_ch = member.guild.get_channel(data["panel_channel_id"])
-                if panel_ch:
-                    try:
-                        msg = await panel_ch.fetch_message(data["panel_msg_id"])
-                        await msg.delete()
-                    except Exception:
-                        pass
+                    save_data()
+                else:
+                    # Комнату уже удалили, пока панель отправлялась (создатель сразу вышел):
+                    # без этого панель осталась бы без комнаты.
+                    await _delete_pvc_panel(member.guild, {"panel_msg_id": msg.id, "panel_channel_id": panel_ch_id})
 
 
 @bot.event
@@ -248,9 +256,9 @@ async def on_ready():
     except discord.HTTPException as exc:       # e.g. over the 100-command limit: don't abort the rest of startup
         print(f"WARNING: tree.sync не удался, слэш-команды не обновлены: {exc}")
     print(f"Bot online: {bot.user} (ID: {bot.user.id})")
-    # Пока бот был выключен, он не видел удалений каналов: убрать то, что за это время
-    # осиротело. Ошибка зачистки не должна мешать остальному старту.
-    for sweep in (sweep_ticket_call_voices,):
+    # Пока бот был выключен, он не видел выходов из войса и удалений каналов: убрать то,
+    # что за это время осиротело. Ошибка зачистки не должна мешать остальному старту.
+    for sweep in (sweep_private_vcs, sweep_ticket_call_voices):
         try:
             await sweep(bot)
         except Exception as exc:
