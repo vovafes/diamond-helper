@@ -70,6 +70,7 @@ from legacy.tickets import (
     ApplicationReviewView,
     PostCloseView,
     TicketPanelView,
+    sweep_ticket_call_voices,
 )
 from legacy.timers import (
     backup_scheduler_loop,
@@ -247,6 +248,13 @@ async def on_ready():
     except discord.HTTPException as exc:       # e.g. over the 100-command limit: don't abort the rest of startup
         print(f"WARNING: tree.sync не удался, слэш-команды не обновлены: {exc}")
     print(f"Bot online: {bot.user} (ID: {bot.user.id})")
+    # Пока бот был выключен, он не видел удалений каналов: убрать то, что за это время
+    # осиротело. Ошибка зачистки не должна мешать остальному старту.
+    for sweep in (sweep_ticket_call_voices,):
+        try:
+            await sweep(bot)
+        except Exception as exc:
+            print(f"WARNING: {sweep.__name__} не удался: {exc!r}")
     await bot.change_presence(activity=discord.Activity(
         type=discord.ActivityType.watching,
         name="DIAMOND Helper"
