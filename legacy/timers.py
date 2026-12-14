@@ -149,24 +149,36 @@ async def vzh_reminder_loop():
             if not (remind_at <= now_msk_dt < target):
                 continue
 
-            recipients = [uid for uid in ev.get("slots", {}).values() if uid]
-            for uid in recipients:
+            # Идемпотентность: флаг и список получателей сохраняем ДО рассылки,
+            # чтобы параллельный/повторный проход (реконнект, перезагрузка данных) не дублировал ЛС.
+            recipients = list(dict.fromkeys(uid for uid in ev.get("slots", {}).values() if uid))
+            already = set(ev.get("reminded_users", []))
+            todo = [uid for uid in recipients if uid not in already]
+            ev["reminded"] = True
+            ev["reminded_users"] = list(already | set(todo))
+            save_data()
+            print(f"INFO: vzh_reminder_loop pid={os.getpid()} event={msg_id} recipients={len(todo)}")
+
+            for uid in todo:
+                # Событие могло быть пересоздано/закрыто во время рассылки — берём актуальное
+                cur = event_lists.get(msg_id)
+                if cur is None or cur.get("closed"):
+                    break
+                if now_msk() >= target:
+                    break
                 try:
                     user = await bot.fetch_user(uid)
                     embed = discord.Embed(
                         title="⏰ Напоминание о сборе ВЗХ",
                         description=(
-                            f"**{ev.get('title', 'ВЗХ')}**\n"
-                            f"Начало в `{ev.get('event_time')}` — через 30 минут!"
+                            f"**{cur.get('title', 'ВЗХ')}**\n"
+                            f"Начало в `{cur.get('event_time')}` — через 30 минут!"
                         ),
                         color=discord.Color.orange(),
                     )
                     await user.send(embed=embed)
                 except Exception as e:
                     print(f"WARNING: vzh_reminder_loop DM {uid}: {e}")
-
-            ev["reminded"] = True
-            save_data()
         except Exception as e:
             print(f"WARNING: vzh_reminder_loop event {msg_id}: {e}")
 

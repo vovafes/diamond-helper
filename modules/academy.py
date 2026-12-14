@@ -51,6 +51,12 @@ CREATE TABLE IF NOT EXISTS academy_points (
     threshold_notified INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (guild_id, user_id)
 );
+CREATE TABLE IF NOT EXISTS academy_threads (
+    guild_id  INTEGER NOT NULL,
+    user_id   INTEGER NOT NULL,
+    thread_id INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, user_id)
+);
 CREATE TABLE IF NOT EXISTS academy_panels (
     guild_id   INTEGER PRIMARY KEY,
     channel_id INTEGER,
@@ -498,6 +504,16 @@ def _me_lines(guild_id: int, user_id: int, cfg: dict) -> list[str]:
     return lines
 
 
+async def send_my_points(interaction: discord.Interaction) -> None:
+    """«Мои баллы»: общий ответ для кнопки панели академии и кнопки личного кабинета (ephemeral)."""
+    cfg = modules.get_config(interaction.guild_id, "academy")
+    if not cfg["enabled"]:
+        return await interaction.response.send_message("❌ Академия выключена.", ephemeral=True)
+    lines = await db.run(_me_lines, interaction.guild_id, interaction.user.id, cfg)
+    e = embeds.make("📊 Мои баллы академии", embeds.clip("\n".join(lines), 4000), 0x5865F2)
+    await interaction.response.send_message(embed=e, ephemeral=True)
+
+
 class PanelView(ui.View):
     def __init__(self):
         super().__init__(timeout=None)
@@ -513,12 +529,7 @@ class PanelView(ui.View):
 
     @ui.button(label="Мои баллы", emoji="📊", style=discord.ButtonStyle.secondary, custom_id="academy:me")
     async def me(self, interaction: discord.Interaction, button: ui.Button):
-        cfg = modules.get_config(interaction.guild_id, "academy")
-        if not cfg["enabled"]:
-            return await interaction.response.send_message("❌ Академия выключена.", ephemeral=True)
-        lines = await db.run(_me_lines, interaction.guild_id, interaction.user.id, cfg)
-        e = embeds.make("📊 Мои баллы академии", embeds.clip("\n".join(lines), 4000), 0x5865F2)
-        await interaction.response.send_message(embed=e, ephemeral=True)
+        await send_my_points(interaction)
 
     @ui.button(label="Топ", emoji="🏆", style=discord.ButtonStyle.secondary, custom_id="academy:top")
     async def top(self, interaction: discord.Interaction, button: ui.Button):
@@ -543,10 +554,91 @@ async def _delete_message(guild: discord.Guild, ch_id, msg_id) -> None:
         pass
 
 
-async def _remove_report_messages(guild: discord.Guild, row: dict) -> None:
-    """После решения отчёт пропадает отовсюду; участник узнаёт итог в ЛС и в «Мои баллы»."""
-    await _delete_message(guild, row["report_channel_id"], row["report_message_id"])
-    await _delete_message(guild, row["review_channel_id"], row["review_message_id"])
+async def _edit_review_message(guild: discord.Guild, row: dict) -> None:
+    """После решения отчёт остаётся в канале проверки: статус в эмбеде, кнопки и пинг убираются."""
+    ch = guild.get_channel(row["review_channel_id"]) if row["review_channel_id"] else None
+    if ch is None or not row["review_message_id"]:
+        return
+    try:
+        msg = await ch.fetch_message(row["review_message_id"])
+        await msg.edit(content=None, embed=build_report_embed(row, f"<@{row['user_id']}>"), view=None)
+    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+        pass
+
+
+# ── ветки участников в канале проверки ──────────────────────────────────────
+
+def get_thread_id(guild_id: int, user_id: int) -> int | None:
+    rows = db.query("SELECT thread_id FROM academy_threads WHERE guild_id=? AND user_id=?", (guild_id, user_id))
+    return rows[0]["thread_id"] if rows else None
+
+
+def save_thread_id(guild_id: int, user_id: int, thread_id: int) -> None:
+    db.execute("INSERT INTO academy_threads (guild_id, user_id, thread_id) VALUES (?,?,?) "
+               "ON CONFLICT(guild_id, user_id) DO UPDATE SET thread_id=excluded.thread_id", (guild_id, user_id, thread_id))
+
+
+_thread_lock = asyncio.Lock()   # два одобрения подряд не должны создать две ветки одному человеку
+
+
+async def _existing_thread(guild: discord.Guild, thread_id: int):
+    """Сохранённая ветка или None, если её удалили (или бот её больше не видит)."""
+    th = guild.get_channel_or_thread(thread_id) if hasattr(guild, "get_channel_or_thread") else None
+    if th is None:
+        try:
+            th = await guild.fetch_channel(thread_id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            return None
+    return th if isinstance(th, discord.Thread) or hasattr(th, "send") else None
+
+
+async def member_thread(guild: discord.Guild, cfg: dict, user_id: int, name: str):
+    """Ветка участника в канале проверки: берёт сохранённую, иначе создаёт (и запоминает).
+    None — если канала нет или у бота нет прав на ветки (тогда всё работает без веток)."""
+    rev_ch = guild.get_channel(cfg["review_channel"]) if cfg["review_channel"] else None
+    if rev_ch is None or not hasattr(rev_ch, "create_thread"):
+        return None
+    async with _thread_lock:
+        tid = await db.run(get_thread_id, guild.id, user_id)
+        if tid:
+            th = await _existing_thread(guild, tid)
+            if th is not None:
+                if getattr(th, "archived", False):
+                    try:
+                        await th.edit(archived=False)
+                    except (discord.Forbidden, discord.HTTPException):
+                        pass
+                return th
+        me = getattr(guild, "me", None)
+        if me is not None:
+            perms = rev_ch.permissions_for(me)
+            if not (perms.create_public_threads and perms.send_messages_in_threads):
+                print(f"WARNING: academy: у бота нет прав на ветки в #{rev_ch.name} (нужны create_public_threads и send_messages_in_threads)")
+                return None
+        try:
+            th = await rev_ch.create_thread(name=f"🎓 {name}"[:100], type=discord.ChannelType.public_thread,
+                                            auto_archive_duration=10080, reason="Академия: одобренные отчёты участника")
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            print(f"WARNING: academy: не удалось создать ветку для {user_id}: {exc}")
+            return None
+        await db.run(save_thread_id, guild.id, user_id, th.id)
+        return th
+
+
+async def _send_to_thread(guild: discord.Guild, cfg: dict, user_id: int, name: str, **kw) -> bool:
+    """Отправить в ветку участника. Если ветку удалили вручную — тихо создаём новую и повторяем один раз."""
+    for _ in range(2):
+        th = await member_thread(guild, cfg, user_id, name)
+        if th is None:
+            return False
+        try:
+            await th.send(allowed_mentions=discord.AllowedMentions.none(), **kw)
+            return True
+        except discord.NotFound:
+            await db.run(db.execute, "DELETE FROM academy_threads WHERE guild_id=? AND user_id=?", (guild.id, user_id))
+        except (discord.Forbidden, discord.HTTPException):
+            return False
+    return False
 
 
 async def remove_public_copies(guild: discord.Guild) -> int:
@@ -576,12 +668,16 @@ async def after_points(guild: discord.Guild, user_id: int, before: int, after: i
         await ch.send(text, allowed_mentions=discord.AllowedMentions(everyone=False, users=[discord.Object(user_id)], roles=roles))
     except (discord.Forbidden, discord.HTTPException):
         pass
+    # то же самое — в ветку участника (без пингов: проверяющих уже позвали в канале)
+    member = guild.get_member(user_id)
+    await _send_to_thread(guild, cfg, user_id, member.display_name if member else str(user_id),
+                          content=f"🎉 Набрано {after}/{cfg['threshold']} баллов академии — можно рассматривать перевод.")
     return True
 
 
 async def review(guild: discord.Guild, report_id: int, status: str, reviewer, reason: str | None = None) -> dict:
     row, before, after = await db.run(decide, report_id, status, reviewer, reason)
-    await _remove_report_messages(guild, row)
+    await _edit_review_message(guild, row)
     cfg = modules.get_config(guild.id, "academy")
     member = guild.get_member(row["user_id"])
     if member is not None and cfg["dm_notify"]:
@@ -595,6 +691,8 @@ async def review(guild: discord.Guild, report_id: int, status: str, reviewer, re
         except (discord.Forbidden, discord.HTTPException):
             pass
     if status == "approved":
+        name = member.display_name if member is not None else (row.get("user_name") or str(row["user_id"]))
+        await _send_to_thread(guild, cfg, row["user_id"], name, embed=build_report_embed(row, f"<@{row['user_id']}>"))
         await after_points(guild, row["user_id"], before, after)
     return row
 

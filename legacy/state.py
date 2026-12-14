@@ -503,6 +503,9 @@ def load_data():
 
         # Сборы
         for mid, ev in data.get("event_lists", {}).items():
+            if int(mid) in event_lists:
+                # Повторный on_ready (реконнект): in-memory новее диска, не затираем
+                continue
             event_lists[int(mid)] = {
                 **{k: v for k, v in ev.items() if k not in ("slots", "reserve")},
                 "slots": {int(s): uid for s, uid in ev.get("slots", {}).items()},
