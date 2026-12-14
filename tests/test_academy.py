@@ -225,10 +225,9 @@ async def main():
     approve = ac.ApproveButton(row["id"])
     i, out = inter(cadet); await approve.callback(i); assert "только проверяющие" in out[-1]
     i, out = inter(tm); await approve.callback(i); assert "одобрен" in out[-1]
-    assert ac.get_points(G, 1) == 5 and not rev_msg.deleted and "+5" in cadet.dms[-1]
-    # отчёт остаётся в канале проверки: статус в эмбеде, без кнопок и пинга
-    ed = rev_msg.edits[-1]
-    assert ed["view"] is None and ed["content"] is None and ed["embed"].fields[2].value == "✅ Одобрено"
+    assert ac.get_points(G, 1) == 5 and "+5" in cadet.dms[-1]
+    # одобренный отчёт уезжает в ветку и удаляется из канала проверки
+    assert rev_msg.deleted and ac.get_report(row["id"])["review_message_id"] is None
     # одобрение -> ветка участника с копией отчёта, thread_id в БД
     tid = ac.get_thread_id(G, 1); th = THREADS[tid]
     assert th.name == "🎓 cadet" and len(th.msgs) == 1 and th.last.kw["embed"].title.startswith(f"Отчёт #{row['id']}")
@@ -258,12 +257,12 @@ async def main():
     rid = db.query("SELECT MAX(id) AS i FROM academy_reports")[0]["i"]
     n = len(review.msgs)
     i, out = inter(tm); await ac.ApproveButton(rid).callback(i)
-    ping = review.last
-    assert len(review.msgs) == n + 1 and "набрал(а) 10/10" in ping.content and "<@&14>" in ping.content
+    ping = THREADS[tid].last
+    assert len(review.msgs) == n and "набрал(а) 10/10" in ping.content and "<@&14>" in ping.content
     assert [r.id for r in ping.kw["allowed_mentions"].roles] == [14]
     assert len(THREADS) == 1 and len(THREADS[tid].msgs) == 3 and "10/10" in THREADS[tid].last.content   # отчёт + порог, ветка переиспользована
     await modules.run_action("academy", "give", {"user": "1", "amount": 3}, ctx)
-    assert ac.get_points(G, 1) == 13 and len(review.msgs) == n + 1                  # notified only once
+    assert ac.get_points(G, 1) == 13 and len(review.msgs) == n and len(THREADS[tid].msgs) == 3   # notified only once
 
     # ветку удалили вручную -> тихо создаётся новая; архивную разархивируем
     THREADS[tid].gone = True
@@ -287,7 +286,8 @@ async def main():
     # manual give also checks the threshold (fallback ping: reviewers / ticket manager)
     setc(threshold_ping_roles=[])
     assert "Выдано 12" in await modules.run_action("academy", "give", {"user": "3", "amount": 12}, ctx)
-    assert "<@&11>" in review.last.content and "<@3>" in review.last.content
+    t3 = THREADS[ac.get_thread_id(G, 3)].last.content          # пинг порога — в ветке участника, не в канале
+    assert "<@&11>" in t3 and "<@3>" in t3
     assert "Снято 12" in await modules.run_action("academy", "take", {"user": "3", "amount": 50}, ctx)
 
     # me / top

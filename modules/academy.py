@@ -632,7 +632,8 @@ async def _send_to_thread(guild: discord.Guild, cfg: dict, user_id: int, name: s
         if th is None:
             return False
         try:
-            await th.send(allowed_mentions=discord.AllowedMentions.none(), **kw)
+            kw.setdefault("allowed_mentions", discord.AllowedMentions.none())
+            await th.send(**kw)
             return True
         except discord.NotFound:
             await db.run(db.execute, "DELETE FROM academy_threads WHERE guild_id=? AND user_id=?", (guild.id, user_id))
@@ -652,32 +653,33 @@ async def remove_public_copies(guild: discord.Guild) -> int:
 
 
 async def after_points(guild: discord.Guild, user_id: int, before: int, after: int) -> bool:
-    """После любого начисления: если набран порог — один раз сообщить в канал проверки."""
+    """После любого начисления: если набран порог — один раз сообщить в ветке участника."""
     cfg = modules.get_config(guild.id, "academy")
     if not await db.run(check_threshold, guild.id, user_id, before, after, cfg["threshold"]):
         return False
-    ch = guild.get_channel(cfg["review_channel"]) if cfg["review_channel"] else None
-    if ch is None:
-        return True
     role_ids = cfg["threshold_ping_roles"] or _reviewer_role_ids(guild.id, cfg)
     roles = [r for r in (guild.get_role(i) for i in role_ids) if r]
     text = f"🎉 <@{user_id}> набрал(а) {after}/{cfg['threshold']} баллов академии — можно рассматривать перевод."
     if roles:
         text += "\n" + " ".join(r.mention for r in roles)
+    # все дальнейшие действия — в ветке участника; в канал — только если ветка недоступна
+    member = guild.get_member(user_id)
+    mentions = discord.AllowedMentions(everyone=False, users=[discord.Object(user_id)], roles=roles)
+    if await _send_to_thread(guild, cfg, user_id, member.display_name if member else str(user_id),
+                             content=text, allowed_mentions=mentions):
+        return True
+    ch = guild.get_channel(cfg["review_channel"]) if cfg["review_channel"] else None
+    if ch is None:
+        return True
     try:
-        await ch.send(text, allowed_mentions=discord.AllowedMentions(everyone=False, users=[discord.Object(user_id)], roles=roles))
+        await ch.send(text, allowed_mentions=mentions)
     except (discord.Forbidden, discord.HTTPException):
         pass
-    # то же самое — в ветку участника (без пингов: проверяющих уже позвали в канале)
-    member = guild.get_member(user_id)
-    await _send_to_thread(guild, cfg, user_id, member.display_name if member else str(user_id),
-                          content=f"🎉 Набрано {after}/{cfg['threshold']} баллов академии — можно рассматривать перевод.")
     return True
 
 
 async def review(guild: discord.Guild, report_id: int, status: str, reviewer, reason: str | None = None) -> dict:
     row, before, after = await db.run(decide, report_id, status, reviewer, reason)
-    await _edit_review_message(guild, row)
     cfg = modules.get_config(guild.id, "academy")
     member = guild.get_member(row["user_id"])
     if member is not None and cfg["dm_notify"]:
@@ -692,8 +694,15 @@ async def review(guild: discord.Guild, report_id: int, status: str, reviewer, re
             pass
     if status == "approved":
         name = member.display_name if member is not None else (row.get("user_name") or str(row["user_id"]))
-        await _send_to_thread(guild, cfg, row["user_id"], name, embed=build_report_embed(row, f"<@{row['user_id']}>"))
+        in_thread = await _send_to_thread(guild, cfg, row["user_id"], name, embed=build_report_embed(row, f"<@{row['user_id']}>"))
+        if in_thread:   # отчёт переехал в ветку — из канала проверки убираем
+            await _delete_message(guild, row["review_channel_id"], row["review_message_id"])
+            await db.run(db.execute, "UPDATE academy_reports SET review_channel_id=NULL, review_message_id=NULL WHERE id=?", (row["id"],))
+        else:           # ветки нет — не теряем отчёт, оставляем в канале со статусом
+            await _edit_review_message(guild, row)
         await after_points(guild, row["user_id"], before, after)
+    else:
+        await _edit_review_message(guild, row)
     return row
 
 
